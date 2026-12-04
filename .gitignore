@@ -1,0 +1,9 @@
+# Saidas e dados derivados do jogo: nunca versionar
+indice.csv
+*.csv
+*.enc
+*.kom
+tools/
+teste_saida/
+__pycache__/
+*.pyc
