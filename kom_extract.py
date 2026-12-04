@@ -5,8 +5,8 @@ Uso:
   python kom_extract.py list    <pasta_ou_kom> [--csv indice.csv]
   python kom_extract.py verify  <pasta_ou_kom> [--jobs N] [--key-cache chaves.json]
   python kom_extract.py extract <pasta_ou_kom> <saida> [--raw] [--filtro .wav]
-                                [--jobs N] [--key-cache chaves.json]
-  python kom_extract.py retry   <pasta_ou_kom> <saida> [--jobs N] [--key-cache chaves.json]
+                                [--pular-existentes] [--jobs N] [--key-cache chaves.json]
+  python kom_extract.py retry   <pasta_ou_kom> <saida> [--raw] [--jobs N] [--key-cache chaves.json]
 
 Algoritmos suportados:
   0: zlib puro.
@@ -17,6 +17,7 @@ Requer pycryptodome. Tabelas de chaves MIT (AngelsOnlineDev / Rockmizx),
 veja LICENSE-THIRD-PARTY.
 """
 import argparse
+import collections
 import csv
 import hashlib
 import json
@@ -47,19 +48,37 @@ LJ_MAGIC = b'\x1bLJ'
 STG_BOM = b'\xff\xfe'
 ZLIB_MAGICS = (b'\x78\x01', b'\x78\x5e', b'\x78\x9c', b'\x78\xda')
 
+FAILS_NAME = '_falhas.txt'
+WHOLE_KOM = '*'  # nome usado em _falhas.txt quando o .kom inteiro nao pode ser lido
+
 
 class Entry:
     __slots__ = ('name', 'size', 'csize', 'checksum', 'alg', 'mapped', 'offset')
+
+
+def xor_cycle(data, key):
+    """XOR com chave repetida, feito com inteiros (muito mais rapido que byte a byte)."""
+    n = len(data)
+    if not n:
+        return b''
+    pad = (key * (n // len(key) + 1))[:n]
+    return (int.from_bytes(data, 'little') ^ int.from_bytes(pad, 'little')).to_bytes(n, 'little')
 
 
 def read_index(f):
     head = f.read(HEADER_SIZE)
     if not head.startswith(MAGIC):
         raise ValueError('assinatura desconhecida: %r' % head[:27])
-    count, _flag, _seed, _unk, _xml_adler, xml_size = struct.unpack('<6I', head[0x34:])
+    if len(head) != HEADER_SIZE:
+        raise ValueError('cabecalho truncado')
+    count, _flag, _seed, _unk, xml_adler, xml_size = struct.unpack('<6I', head[0x34:])
     enc = f.read(xml_size)
+    if len(enc) != xml_size:
+        raise ValueError('indice truncado: %d de %d bytes' % (len(enc), xml_size))
+    if zlib.adler32(enc) != xml_adler:
+        raise ValueError('indice corrompido (adler32 do cabecalho nao confere)')
     key = bytes(a ^ b for a, b in zip(enc[:12], PROLOG))
-    xml = bytes(b ^ key[i % 12] for i, b in enumerate(enc))
+    xml = xor_cycle(enc, key)
     if not xml.startswith(PROLOG) or not xml.rstrip().endswith(b'</Files>'):
         raise ValueError('nao foi possivel decifrar o indice')
     entries = []
@@ -81,6 +100,8 @@ def read_index(f):
 
 
 def find_koms(path):
+    """[(caminho_completo, caminho_relativo)]. O relativo sempre usa '/', em qualquer SO,
+    para que _falhas.txt e o inventario sejam identicos no Windows e no Linux."""
     if os.path.isfile(path):
         return [(path, os.path.basename(path))]
     out = []
@@ -88,8 +109,8 @@ def find_koms(path):
         for fn in fns:
             if fn.lower().endswith('.kom'):
                 full = os.path.join(dp, fn)
-                out.append((full, os.path.relpath(full, path)))
-    return sorted(out)
+                out.append((full, os.path.relpath(full, path).replace(os.sep, '/')))
+    return sorted(out, key=lambda k: k[1])
 
 
 def safe_name(name):
@@ -97,6 +118,28 @@ def safe_name(name):
     name = name.replace('\\', '/').split('/')[-1]
     name = re.sub(r'[<>:"|?*\x00-\x1f]', '_', name).strip(' .')
     return name or '_sem_nome'
+
+
+def out_names(entries):
+    """Nome de saida de cada entrada, na ordem do indice.
+
+    Duas entradas do mesmo .kom que cairiam no mesmo arquivo (nomes iguais ou que
+    so diferem por maiusculas/minusculas, o que colide no Windows e no macOS)
+    ganham o sufixo ~2, ~3... em vez de uma sobrescrever a outra em silencio.
+    """
+    used = set()
+    names = []
+    for e in entries:
+        base = safe_name(e.name)
+        nome = base
+        n = 1
+        while nome.lower() in used:
+            n += 1
+            stem, ext = os.path.splitext(base)
+            nome = '%s~%d%s' % (stem, n, ext)
+        used.add(nome.lower())
+        names.append(nome)
+    return names
 
 
 def long_path(path):
@@ -145,7 +188,7 @@ def utf16_plausible(buf):
         return False
     good = 0
     for c in t:
-        if c in '\t\n\r\ufeff':
+        if c in '\t\n\r﻿':
             good += 1
             continue
         cat = unicodedata.category(c)
@@ -200,24 +243,57 @@ def bf_decrypt(blob, hot, expect_size, text_mode):
     return None, -1
 
 
-def aes_decrypt(blob, hot_pair):
-    """Camada AES-256-CBC do alg 3. Devolve (stream_zlib, par) ou (None, None)."""
+_AES_TABLE = None
+
+
+def aes_table():
+    """([(chave, cifrador ECB)] por chave distinta, {2 primeiros bytes do IV: [IVs]})."""
+    global _AES_TABLE
+    if _AES_TABLE is None:
+        keys = list(dict.fromkeys(key for key, _iv in AES_PAIRS))
+        by_prefix = {}
+        for iv in dict.fromkeys(iv for _key, iv in AES_PAIRS):
+            by_prefix.setdefault(iv[:2], []).append(iv)
+        _AES_TABLE = ([(key, AES.new(key, AES.MODE_ECB)) for key in keys], by_prefix)
+    return _AES_TABLE
+
+
+def aes_open(blob, key, iv):
+    """Decifra com um par e devolve o conteudo inflado, ou None se nao for zlib valido.
+
+    O stream zlib vem seguido de padding PKCS#7; zlib.decompress ignora o que
+    sobra depois do fim do stream, entao nao e preciso remove-lo antes.
+    """
+    aligned = len(blob) - len(blob) % 16
+    return inflate(AES.new(key, AES.MODE_CBC, iv).decrypt(blob[:aligned]))
+
+
+def aes_decrypt(blob, hot):
+    """Camada AES-256-CBC do alg 3. Devolve (conteudo_inflado, par) ou (None, None).
+
+    Tenta primeiro os pares que ja serviram neste .kom (hot) e depois todas as
+    combinacoes chave x IV do corpus: parte dos pares de gc_aes_keys.py foi
+    reconstruida pareando eventos por contador, entao chave e IV corretos podem
+    estar listados em pares diferentes. O teste barato e o magic zlib no 1o
+    bloco (P0 = D(C0) xor IV); so entao o blob inteiro e decifrado e inflado.
+    """
     if len(blob) < 16:
         return None, None
-    pairs = [hot_pair] if hot_pair else AES_PAIRS
-    aligned = len(blob) - len(blob) % 16
-    for key, iv in pairs:
-        first = AES.new(key, AES.MODE_ECB).decrypt(blob[:16])
-        p0 = bytes(a ^ b for a, b in zip(first, iv))
-        if p0[:2] not in ZLIB_MAGICS:
-            continue
-        dec = AES.new(key, AES.MODE_CBC, iv).decrypt(blob[:aligned])
-        if inflate(dec) is not None:
-            return dec, (key, iv)
-        pad = dec[-1]
-        if 1 <= pad <= 16 and all(b == pad for b in dec[-pad:]):
-            if inflate(dec[:-pad]) is not None:
-                return dec[:-pad], (key, iv)
+    c0 = blob[:16]
+    for key, iv in hot:
+        first = AES.new(key, AES.MODE_ECB).decrypt(c0)
+        if bytes((first[0] ^ iv[0], first[1] ^ iv[1])) in ZLIB_MAGICS:
+            out = aes_open(blob, key, iv)
+            if out is not None:
+                return out, (key, iv)
+    table, by_prefix = aes_table()
+    for key, ecb in table:
+        first = ecb.decrypt(c0)
+        for magic in ZLIB_MAGICS:
+            for iv in by_prefix.get(bytes((first[0] ^ magic[0], first[1] ^ magic[1])), ()):
+                out = aes_open(blob, key, iv)
+                if out is not None:
+                    return out, (key, iv)
     return None, None
 
 
@@ -240,14 +316,13 @@ def unpack(e, blob, bf_hot, aes_hot, key_cache):
         bf_hot.add(idx)
         return data, idx
     if e.alg == 3:
-        dec, pair = aes_decrypt(blob, aes_hot[0] if aes_hot else None)
-        if dec is None:
+        inner, pair = aes_decrypt(blob, aes_hot)
+        if inner is None:
             raise ValueError('par AES nao encontrado')
         if not aes_hot or aes_hot[0] != pair:
+            if pair in aes_hot:
+                aes_hot.remove(pair)
             aes_hot.insert(0, pair)
-        inner = inflate(dec)
-        if inner is None:
-            raise ValueError('zlib interno invalido')
         if len(inner) != e.size:
             raise ValueError('tamanho interno nao confere')
         if (inner[:4] == KL_MAGIC
@@ -265,34 +340,86 @@ def unpack(e, blob, bf_hot, aes_hot, key_cache):
     raise ValueError('algoritmo desconhecido: %d' % e.alg)
 
 
+def fail_line(rel, name, alg, reason):
+    return '%s :: %s (alg %s: %s)' % (rel, name, alg, reason)
+
+
+def parse_fail(line):
+    """Linha de _falhas.txt -> (kom, nome) ou None. Aceita '\\' gravado por versoes antigas."""
+    line = line.strip()
+    if ' :: ' not in line:
+        return None
+    rel, resto = line.split(' :: ', 1)
+    return rel.replace('\\', '/'), resto.rsplit(' (alg ', 1)[0]
+
+
+def same_size(path, size):
+    try:
+        return os.path.getsize(path) == size
+    except OSError:
+        return False
+
+
 def process_kom(task):
-    full, rel, saida, raw, filtro, key_cache = task
+    """Processa um .kom. Nunca levanta excecao: um .kom ilegivel vira uma falha no relatorio."""
+    rel = task[1]
     t0 = time.time()
+    try:
+        return _process_kom(task, t0)
+    except Exception as ex:  # indice corrompido, arquivo sumiu, disco cheio...
+        return {'rel': rel, 'ok': {0: 0, 2: 0, 3: 0}, 'raw': 0, 'skipped': 0, 'renamed': [],
+                'fails': [fail_line(rel, WHOLE_KOM, '?', '%s: %s' % (type(ex).__name__, ex))],
+                'discovered': {}, 'secs': time.time() - t0}
+
+
+def _process_kom(task, t0):
+    full, rel, saida, raw, filtro, key_cache, only, skip_existing = task
     ok = {0: 0, 2: 0, 3: 0}
     fails = []
-    n_raw = 0
+    renamed = []
+    n_raw = skipped = 0
     discovered = {}
     bf_hot = set()
     aes_hot = []
     dest = None
+    dest_ready = False
     if saida:
         dest = long_path(os.path.join(saida, os.path.splitext(rel)[0]))
+
+    def target(nome):
+        nonlocal dest_ready
+        if not dest_ready:
+            os.makedirs(dest, exist_ok=True)
+            dest_ready = True
+        return os.path.join(dest, nome)
+
+    def enc_name(e, nome):
+        return '%s.alg%d.%s.enc' % (nome, e.alg, re.sub(r'[^0-9A-Za-z]', '_', e.mapped))
+
     with open(full, 'rb') as f:
         entries = read_index(f)
-        for e in entries:
+        if entries:
+            last = entries[-1]
+            if os.fstat(f.fileno()).st_size < last.offset + last.csize:
+                raise ValueError('arquivo truncado (menor que o indice declara)')
+        for e, nome in zip(entries, out_names(entries)):
             if filtro and not e.name.lower().endswith(filtro):
+                continue
+            if only is not None and e.name not in only:
+                continue
+            if nome != safe_name(e.name):
+                renamed.append('%s :: %s -> %s' % (rel, e.name, nome))
+            if skip_existing and dest and same_size(os.path.join(dest, nome), e.size):
+                skipped += 1
                 continue
             f.seek(e.offset)
             blob = f.read(e.csize)
             try:
                 data, idx = unpack(e, blob, bf_hot, aes_hot, key_cache)
-            except Exception as ex:
-                fails.append('%s :: %s (alg %d: %s)' % (rel, e.name, e.alg, ex))
+            except Exception as ex:  # unpack nao faz E/S: qualquer erro aqui e da entrada, nao do .kom
+                fails.append(fail_line(rel, e.name, e.alg, ex))
                 if raw and saida:
-                    os.makedirs(dest, exist_ok=True)
-                    nome = '%s.alg%d.%s.enc' % (
-                        safe_name(e.name), e.alg, re.sub(r'[^0-9A-Za-z]', '_', e.mapped))
-                    with open(os.path.join(dest, nome), 'wb') as out:
+                    with open(target(enc_name(e, nome)), 'wb') as out:
                         out.write(blob)
                     n_raw += 1
                 continue
@@ -300,11 +427,15 @@ def process_kom(task):
                 discovered[e.mapped] = idx
             ok[e.alg] += 1
             if saida:
-                os.makedirs(dest, exist_ok=True)
-                with open(os.path.join(dest, safe_name(e.name)), 'wb') as out:
+                with open(target(nome), 'wb') as out:
                     out.write(data)
-    return {'rel': rel, 'ok': ok, 'fails': fails, 'raw': n_raw,
-            'discovered': discovered, 'secs': time.time() - t0}
+                if only is not None:  # retry: a entrada era pendente; o .enc dela ficou obsoleto
+                    try:
+                        os.remove(os.path.join(dest, enc_name(e, nome)))
+                    except OSError:
+                        pass
+    return {'rel': rel, 'ok': ok, 'fails': fails, 'raw': n_raw, 'skipped': skipped,
+            'renamed': renamed, 'discovered': discovered, 'secs': time.time() - t0}
 
 
 def load_cache(path):
@@ -316,11 +447,48 @@ def load_cache(path):
 
 def save_cache(path, cache):
     if path:
-        with open(path, 'w', encoding='utf-8') as f:
+        tmp = path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(cache, f, indent=0, sort_keys=True)
+        os.replace(tmp, path)
+
+
+def update_fail_report(saida, processed, filtro, only, new_fails):
+    """Reescreve <saida>/_falhas.txt e devolve todas as linhas pendentes.
+
+    Saem as linhas das entradas reprocessadas nesta execucao (entram as falhas
+    novas no lugar); ficam as de .kom ou entradas que esta execucao nao cobriu
+    (por causa de --filtro, do retry ou de uma origem parcial). Sem pendencias
+    o arquivo e removido, para que retry e inventario nao usem dados velhos.
+    """
+    path = os.path.join(saida, FAILS_NAME)
+    kept = []
+    if os.path.exists(path):
+        with open(path, encoding='utf-8') as f:
+            for line in f:
+                parsed = parse_fail(line)
+                if not parsed:
+                    continue
+                rel, name = parsed
+                covered = rel in processed
+                if covered and name != WHOLE_KOM:
+                    if filtro and not name.lower().endswith(filtro):
+                        covered = False
+                    elif only is not None and only.get(rel) is not None and name not in only[rel]:
+                        covered = False
+                if not covered:
+                    kept.append(line.strip())
+    lines = kept + list(new_fails)
+    if lines:
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(lines) + '\n')
+    elif os.path.exists(path):
+        os.remove(path)
+    return lines
 
 
 def run_jobs(args, saida, only=None):
+    """only: None (tudo) ou {kom_relativo: conjunto de nomes | None para o kom inteiro}."""
     koms = find_koms(args.origem)
     if only is not None:
         koms = [(full, rel) for full, rel in koms if rel in only]
@@ -330,12 +498,17 @@ def run_jobs(args, saida, only=None):
     cache = load_cache(args.key_cache)
     jobs = args.jobs or min(8, os.cpu_count() or 1)
     raw = getattr(args, 'raw', False)
+    skip_existing = getattr(args, 'pular_existentes', False)
     filtro = getattr(args, 'filtro', None)
     filtro = filtro.lower() if filtro else None
-    tasks = [(full, rel, saida, raw, filtro, cache) for full, rel in koms]
+    # maiores primeiro: os .kom gigantes nao ficam para o fim com os outros processos ociosos
+    koms.sort(key=lambda k: -os.path.getsize(k[0]))
+    tasks = [(full, rel, saida, raw, filtro, cache, only.get(rel) if only else None, skip_existing)
+             for full, rel in koms]
     tot_ok = {0: 0, 2: 0, 3: 0}
-    tot_fail = tot_raw = 0
+    tot_raw = tot_skip = 0
     all_fails = []
+    all_renamed = []
     t0 = time.time()
     done = 0
     with ProcessPoolExecutor(max_workers=jobs) as ex:
@@ -345,30 +518,42 @@ def run_jobs(args, saida, only=None):
             done += 1
             for a in tot_ok:
                 tot_ok[a] += r['ok'][a]
-            tot_fail += len(r['fails'])
             tot_raw += r['raw']
+            tot_skip += r['skipped']
             all_fails.extend(r['fails'])
+            all_renamed.extend(r['renamed'])
             cache.update(r['discovered'])
             n = sum(r['ok'].values())
-            print('[%d/%d] %s: ok=%d (a0=%d a2=%d a3=%d) falhas=%d raw=%d %.1fs'
+            print('[%d/%d] %s: ok=%d (a0=%d a2=%d a3=%d) falhas=%d raw=%d pulados=%d %.1fs'
                   % (done, len(koms), r['rel'], n, r['ok'][0], r['ok'][2], r['ok'][3],
-                     len(r['fails']), r['raw'], r['secs']), flush=True)
+                     len(r['fails']), r['raw'], r['skipped'], r['secs']), flush=True)
             if args.key_cache and done % 100 == 0:
                 save_cache(args.key_cache, cache)
     save_cache(args.key_cache, cache)
     total = sum(tot_ok.values())
-    print('\nTOTAL: %d arquivos ok (a0=%d a2=%d a3=%d), %d falhas, %d .enc gravados, '
+    print('\nTOTAL: %d arquivos ok (a0=%d a2=%d a3=%d), %d falhas, %d pulados, %d .enc gravados, '
           '%d chaves no cache, %.1f min'
-          % (total, tot_ok[0], tot_ok[2], tot_ok[3], tot_fail, tot_raw,
+          % (total, tot_ok[0], tot_ok[2], tot_ok[3], len(all_fails), tot_skip, tot_raw,
              len(cache), (time.time() - t0) / 60))
+    for line in all_renamed:
+        print('RENOMEADO (nome repetido no .kom) ' + line)
     if all_fails:
-        for line in all_fails[:50]:
+        grupos = collections.Counter()
+        for line in all_fails:
+            rel, resto = line.split(' :: ', 1)
+            grupos[(rel, resto.rsplit(' (alg ', 1)[-1].rstrip(')'))] += 1
+        print('\nfalhas por .kom:')
+        for (rel, motivo), n in sorted(grupos.items()):
+            print('  %5d  %s  (alg %s)' % (n, rel, motivo))
+        for line in sorted(all_fails)[:50]:
             print('FALHA ' + line)
-        if saida:
-            with open(os.path.join(saida, '_falhas.txt'), 'w', encoding='utf-8') as f:
-                f.write('\n'.join(all_fails) + '\n')
-            print('relatorio completo: %s' % os.path.join(saida, '_falhas.txt'))
-    return 1 if tot_fail else 0
+        if len(all_fails) > 50:
+            print('... e mais %d' % (len(all_fails) - 50))
+    if saida:
+        pend = update_fail_report(saida, {rel for _full, rel in koms}, filtro, only, sorted(all_fails))
+        if pend:
+            print('pendencias registradas (%d): %s' % (len(pend), os.path.join(saida, FAILS_NAME)))
+    return 1 if all_fails else 0
 
 
 def cmd_list(args):
@@ -407,20 +592,34 @@ def cmd_extract(args):
 
 
 def cmd_retry(args):
-    """Reprocessa apenas os .kom listados em <saida>/_falhas.txt."""
-    fails_path = os.path.join(args.saida, '_falhas.txt')
+    """Reprocessa apenas as entradas listadas em <saida>/_falhas.txt."""
+    fails_path = os.path.join(args.saida, FAILS_NAME)
     if not os.path.exists(fails_path):
         print('nada a repetir: %s nao existe' % fails_path)
         return 0
+    only = {}
     with open(fails_path, encoding='utf-8') as f:
-        only = {line.split(' :: ')[0] for line in f if line.strip()}
+        for line in f:
+            parsed = parse_fail(line)
+            if not parsed:
+                continue
+            rel, name = parsed
+            if name == WHOLE_KOM:
+                only[rel] = None
+            elif only.get(rel, set()) is not None:
+                only.setdefault(rel, set()).add(name)
     if not only:
-        print('nada a repetir: _falhas.txt vazio')
+        print('nada a repetir: %s vazio' % FAILS_NAME)
         return 0
     return run_jobs(args, args.saida, only)
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        try:  # nomes fora do codepage do console (ex.: Hangul no cmd.exe) nao derrubam a execucao
+            stream.reconfigure(errors='replace')
+        except (AttributeError, ValueError):
+            pass
     ap = argparse.ArgumentParser(description='Extrator de .kom do Grand Chase (V.1.0)')
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('list', help='lista o conteudo')
@@ -437,10 +636,12 @@ def main():
     p.add_argument('saida')
     p.add_argument('--raw', action='store_true', help='grava tambem os falhos como .enc')
     p.add_argument('--filtro', help='so nomes que terminam com este texto, ex.: .wav')
+    p.add_argument('--pular-existentes', action='store_true',
+                   help='nao regrava arquivos que ja existem com o tamanho certo (retoma extracao interrompida)')
     p.add_argument('--jobs', type=int, help='processos paralelos (padrao: min(8, cpus))')
     p.add_argument('--key-cache', help='JSON de MappedID -> chave (acelera e persiste)')
     p.set_defaults(fn=cmd_extract)
-    p = sub.add_parser('retry', help='reprocessa so os koms de <saida>/_falhas.txt')
+    p = sub.add_parser('retry', help='reprocessa so as entradas de <saida>/_falhas.txt')
     p.add_argument('origem')
     p.add_argument('saida')
     p.add_argument('--raw', action='store_true', help='grava tambem os falhos como .enc')

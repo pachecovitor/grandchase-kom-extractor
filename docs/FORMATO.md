@@ -25,6 +25,10 @@ Todos os inteiros são de 32 bits, little-endian.
 | `0x48` | Tamanho do índice em bytes |
 | `0x4C` | Índice, seguido dos dados dos arquivos na ordem do índice |
 
+Conferido nos 731 `.kom` de dez/2026: o adler32 em `0x44` bate em todos e o arquivo termina
+exatamente no fim do último dado (sem sobra). O extrator usa as duas coisas para recusar um
+`.kom` corrompido ou truncado antes de ler as entradas.
+
 ## Índice
 
 O índice é um XML cifrado com XOR de chave repetida de 12 bytes, diferente em cada `.kom`.
@@ -47,9 +51,10 @@ Cada entrada tem esta forma:
 - **0**: zlib puro.
 - **2**: `zlib` comprimido e depois cifrado com **Blowfish-ECB**. Os bytes finais que não
   completam um bloco de 8 (`CompressedSize % 8`) ficam sem cifrar.
-- **3**: camada externa **AES-256-CBC** (com padding PKCS#7 ocasional) sobre um stream zlib;
-  o conteúdo inflado é o plaintext final (bytecode KL ou texto UTF-16) ou mais uma camada
-  Blowfish-ECB idêntica à do algoritmo 2.
+- **3**: camada externa **AES-256-CBC** sobre um stream zlib com padding PKCS#7 (presente
+  nas 5.544 entradas que decifram; `CompressedSize` é sempre múltiplo de 16); o conteúdo
+  inflado é o plaintext final (bytecode KL ou texto UTF-16) ou mais uma camada Blowfish-ECB
+  idêntica à do algoritmo 2.
 
 ## Derivação das chaves
 
@@ -72,6 +77,48 @@ mais eventos `pair`/`confirmed`), todos do
 [rockerudon/grandchase_toolkit](https://github.com/rockerudon/grandchase_toolkit).
 As chaves não derivam de nada estático no `.kom` (testado: nome, caminho, campos do
 header, hashes) nem estão em claro nos binários Steam (Themida).
+
+O que os dados mostram (instalação de dez/2026 cruzada com o corpus bruto do toolkit):
+
+- **Um par por `.kom`.** Os 66 `.kom` com entradas alg 3 usam, cada um, um único par para
+  todas as suas entradas; nenhum par se repete entre `.kom`. 60 têm par no corpus, 6 não.
+- **O par não muda quando o `.kom` é atualizado.** As chaves dos 60 `.kom` aparecem nas
+  capturas de abr/2026 em diante e continuam valendo em dez/2026, inclusive para
+  `Stage/script.kom`, `Stage/UI/ui.kom` e `Stage/string.kom`, regravados pelos patches de
+  1 e 2 de dezembro. O par está ligado à identidade do `.kom`, não à versão do conteúdo.
+- **O corpus tem menos pares reais do que parece.** Os 998 pares listados combinam só 446
+  chaves e 446 IVs distintos (parte veio do pareamento de eventos por contador). Só 60
+  chaves abrem algum `.kom` atual; as outras surgem em lotes de ~55 a cada sessão de
+  captura, o que sugere chaves de sessão de outra parte do jogo (hipótese, não conferida).
+- Por causa do pareamento por contador, o extrator testa todas as combinações chave × IV
+  do corpus, não só os pares listados. É barato: `P0 = D(C0) xor IV` precisa começar com o
+  magic zlib, então basta uma decifragem de bloco por chave e uma busca por prefixo de IV.
+- **Teste de chave sem IV.** No CBC o IV só afeta o primeiro bloco. Decifrando o último
+  bloco com o penúltimo como IV, a chave certa mostra o padding PKCS#7 em todas as
+  entradas do `.kom`; uma chave errada acerta ~1 em 255. Serve para saber se uma chave
+  candidata é de um `.kom` mesmo sem o IV.
+
+## Pendências: o que já foi tentado offline
+
+Os 172 arquivos pendentes são as entradas alg 3 de 6 `.kom` sem par:
+`Resource/C948517F170C866F6E5EF805A4AAA341.kom` (70), `Resource/D295D304EEDA5D3ED99CE80CDEA2B4DF.kom`
+(90), `Stage/Fan_Map/azit.kom` (9), `Character/Lire.kom`, `Character/Lupus.kom` e
+`Character/Rin.kom` (1 cada). Tentativas de dez/2026, todas sem resultado:
+
+- Repositórios de origem das chaves: sem pares novos desde ago/2026.
+- Todas as combinações das 446 chaves com os 446 IVs do corpus.
+- Teste de chave sem IV (padding) com as 446 chaves, para o caso de a chave existir no
+  corpus com outro IV.
+- Derivação por hash (MD5, SHA-1, SHA-2, SHA-3, BLAKE2; simples, dupla e sobre o hex) do
+  nome e do caminho do `.kom` (ASCII e UTF-16, com variações de caixa) e dos campos do
+  cabeçalho, isolados e combinados, contra a chave e o IV dos 60 `.kom` conhecidos.
+- Campos do cabeçalho combinados com os seeds da tabela Blowfish (`SHA256(str(n))`, como
+  no alg 2) e combinações das cinco colunas de cada linha da tabela completa.
+- Cópia do mesmo arquivo em outro `.kom` já extraível: nenhum dos 172 nomes se repete.
+- Arquivos locais do jogo fora dos `.kom`: nenhum guarda lista de chaves.
+
+Resta a captura com o jogo aberto carregando esse conteúdo (as duas masmorras, o Azit e os
+três personagens), descrita abaixo.
 
 ## MappedID
 
@@ -97,7 +144,7 @@ por chave, e "UTF-16 plausível" sem BOM/charset é comum em dados aleatórios.
 
 ## Atualizando chaves
 
-Se a KOG rotacionar/adicionar chaves (conteúdo novo), os pares AES precisam ser capturados
+Quando a KOG adiciona `.kom` com alg 3 (conteúdo novo), os pares AES precisam ser capturados
 do jogo em execução via Frida (hooks em `CIPHER_INIT`/`MODE_INIT`/`BULK_DEC`): scripts
 `02_find_offsets.py` e `03_capture_keys.py` do
 [rockerudon/grandchase_toolkit](https://github.com/rockerudon/grandchase_toolkit) (Windows;

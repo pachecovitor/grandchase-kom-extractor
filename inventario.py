@@ -24,7 +24,7 @@ import re
 import struct
 import sys
 
-from kom_extract import find_koms, read_index
+from kom_extract import FAILS_NAME, WHOLE_KOM, find_koms, parse_fail, read_index
 
 EXT_DESC = {
     '.dds': 'Texturas (DirectDraw Surface)',
@@ -54,7 +54,8 @@ def build_info(game):
     steamapps = os.path.dirname(os.path.dirname(os.path.normpath(game)))
     for acf in glob.glob(os.path.join(steamapps, 'appmanifest_*.acf')):
         try:
-            txt = open(acf, encoding='utf-8', errors='replace').read()
+            with open(acf, encoding='utf-8', errors='replace') as fh:
+                txt = fh.read()
         except OSError:
             continue
         if re.search(r'"installdir"\s+"%s"' % re.escape(base), txt):
@@ -66,10 +67,17 @@ def build_info(game):
                 info['size_on_disk'] = int(m.group(1))
             info['appid'] = re.search(r'appmanifest_(\d+)\.acf', acf).group(1)
             break
+    if sys.platform.startswith('win'):
+        info['plataforma'] = 'Steam (Windows)'
+    elif 'compatdata' in game or os.path.isdir(os.path.join(steamapps, 'compatdata')):
+        info['plataforma'] = 'Steam (Linux/Proton)'
+    else:
+        info['plataforma'] = sys.platform
     exe = os.path.join(game, 'GrandChase.exe')
     try:
-        d = open(exe, 'rb').read()
-        pe = struct.unpack_from('<I', d, 0x3c)[0]
+        with open(exe, 'rb') as fh:
+            d = fh.read()
+        pe =struct.unpack_from('<I', d, 0x3c)[0]
         nsec = struct.unpack_from('<H', d, pe + 6)[0]
         optsz = struct.unpack_from('<H', d, pe + 20)[0]
         opt = pe + 24
@@ -107,30 +115,40 @@ def main():
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
-    missing = set()
+    missing = set()        # (kom, nome) que nao decifraram
+    missing_koms = set()   # .kom inteiros que nao puderam ser lidos
     if args.extraida:
-        fp = os.path.join(args.extraida, '_falhas.txt')
+        fp = os.path.join(args.extraida, FAILS_NAME)
         if os.path.exists(fp):
-            for line in open(fp, encoding='utf-8'):
-                if ' :: ' not in line:
-                    continue
-                rel, resto = line.split(' :: ', 1)
-                missing.add((rel, resto.split(' (alg')[0]))
+            with open(fp, encoding='utf-8') as fh:
+                for line in fh:
+                    parsed = parse_fail(line)
+                    if not parsed:
+                        continue
+                    if parsed[1] == WHOLE_KOM:
+                        missing_koms.add(parsed[0])
+                    else:
+                        missing.add(parsed)
 
     rows = []
     by_alg = collections.defaultdict(lambda: [0, 0, 0])
     by_ext = collections.defaultdict(lambda: [0, 0, 0])
     by_dir = collections.defaultdict(lambda: [0, 0, 0])
     by_kom = {}
+    unreadable = []
     for full, rel in find_koms(args.jogo):
-        with open(full, 'rb') as f:
-            entries = read_index(f)
+        try:
+            with open(full, 'rb') as f:
+                entries = read_index(f)
+        except (OSError, ValueError) as ex:
+            unreadable.append((rel, str(ex)))
+            continue
         k = by_kom.setdefault(rel, {'n': 0, 'size': 0, 'alg': collections.Counter(),
                                     'miss': 0, 'disk': os.path.getsize(full)})
         top = rel.split('/')[0] if '/' in rel else '(raiz)'
         for e in entries:
             ext = os.path.splitext(e.name)[1].lower() or '(sem ext)'
-            ok = (rel, e.name) not in missing
+            ok = rel not in missing_koms and (rel, e.name) not in missing
             rows.append((rel, e.name, ext, e.size, e.csize, e.alg,
                          'sim' if ok else 'NAO', e.mapped, '%08x' % e.checksum))
             for agg, key in ((by_alg, e.alg), (by_ext, ext), (by_dir, top)):
@@ -152,7 +170,8 @@ def main():
 
     info = build_info(args.jogo)
     total = len(rows)
-    n_miss = len(missing)
+    pendentes = sorted((r[0], r[1]) for r in rows if r[6] != 'sim')
+    n_miss = len(pendentes)
     n_ok = total - n_miss
     tot_size = sum(r[3] for r in rows)
     pct = 100.0 * n_ok / total if total else 0
@@ -172,7 +191,7 @@ def main():
     L.append('| Steam BuildID | %s |' % info['buildid'])
     L.append('| GrandChase.exe (FileVersion) | %s |' % info['exe_version'])
     L.append('| Tamanho instalado | %s (%d bytes) |' % (human(info['size_on_disk']), info['size_on_disk']))
-    L.append('| Plataforma da coleta | Steam (Linux/Proton) |')
+    L.append('| Plataforma da coleta | %s |' % info['plataforma'])
     L.append('')
     L.append('## Numeros gerais')
     L.append('')
@@ -230,10 +249,20 @@ def main():
         L.append('')
         L.append('| kom | arquivo |')
         L.append('|---|---|')
-        for rel, nome in sorted(missing):
+        for rel, nome in pendentes:
             L.append('| %s | %s |' % (rel, nome))
         L.append('')
         L.append('</details>')
+        L.append('')
+    if unreadable:
+        L.append('## .kom ilegiveis (%d)' % len(unreadable))
+        L.append('')
+        L.append('Fora das contagens acima: o indice nao pode ser lido.')
+        L.append('')
+        L.append('| kom | erro |')
+        L.append('|---|---|')
+        for rel, erro in unreadable:
+            L.append('| %s | %s |' % (rel, erro))
         L.append('')
     L.append('## Regenerar')
     L.append('')
@@ -243,7 +272,8 @@ def main():
     L.append('')
 
     md_path = os.path.join(args.out, 'INVENTARIO.md')
-    open(md_path, 'w', encoding='utf-8').write('\n'.join(L))
+    with open(md_path, 'w', encoding='utf-8', newline='\n') as fh:
+        fh.write('\n'.join(L))
     print('gerados: %s (%s) e %s' % (csv_path, human(os.path.getsize(csv_path)), md_path))
     print('ativos=%d extraidos=%d (%.3f%%) pendentes=%d' % (total, n_ok, pct, n_miss))
 
