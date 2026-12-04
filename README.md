@@ -1,104 +1,126 @@
 # grandchase-kom-extractor
 
-Extrator em Python para os arquivos `.kom` do Grand Chase Classic (Steam), no formato
-`KOG GC TEAM MASSFILE V.1.0.`
+Extrator em Python para os arquivos `.kom` do **Grand Chase Classic** (Steam/Epic), formato
+`KOG GC TEAM MASSFILE V.1.0.` — suporta os três algoritmos de armazenamento (zlib,
+Blowfish-ECB + zlib e AES-256-CBC + zlib + Blowfish-ECB).
 
-*Python extractor for Grand Chase Classic `.kom` archives (format V.1.0). It reads the index of
-every archive and extracts the files stored without encryption. Encrypted entries (textures,
-models, animations, scripts) are **not** supported.*
+*Python extractor for Grand Chase Classic `.kom` archives. Supports all three storage
+algorithms and extracts ~99.9% of the game's assets.*
 
-## O que funciona
+## Status
 
-| Parte | Situação |
-|---|---|
-| Índice de arquivos (XML cifrado) | Funciona em todos os `.kom` |
-| `Algorithm="0"` (zlib puro: quase todos os `.wav`, `.kstg`) | Extrai e confere checksum e tamanho |
-| `Algorithm="2"` (`.dds`, `.p3m`, `.frm`, `.ktp`) | **Não suportado** (cifrado) |
-| `Algorithm="3"` (`.lua`, `.stg`) | **Não suportado** (cifrado) |
+| Algoritmo | Cifra | Conteúdo | Situação |
+|---|---|---|---|
+| Índice XML | XOR 12 bytes (texto conhecido) | lista de arquivos | ✅ todos os `.kom` |
+| `0` | zlib | `.wav`, `.kstg`, etc. | ✅ suportado |
+| `2` | Blowfish-ECB + zlib | `.dds`, `.p3m`, `.frm`, `.ktp` | ✅ suportado |
+| `3` | AES-256-CBC + zlib + Blowfish | `.lua`, `.stg` | ✅ suportado* |
 
-Numa instalação de dezembro de 2026, isso significa cerca de 18 mil arquivos extraíveis
-(3,7 GB) de um total de 307 mil. O grosso do jogo (texturas, modelos e animações) fica de fora.
+**Cobertura na instalação de dez/2026 (Steam, BuildID 27111110):**
+**306.920 de 307.092 ativos extraídos (99,944%)** — 37,4 GB de conteúdo, de 731 `.kom`
+(13,9 GB), em ~8 min com 8 processos. Cada arquivo gravado é verificado (adler32 do blob,
+zlib, tamanho exato do índice e magic bytes).
+
+\* 172 arquivos `.lua` de conteúdo recente ficam pendentes por falta do par AES-256
+(corpus público tem 998 pares). Veja [Limitações](#limitações).
+
+📦 **Inventário completo de ativos:** [`docs/INVENTARIO.md`](docs/INVENTARIO.md)
+(resumo por tipo/pasta/kom) e [`docs/inventario.csv.gz`](docs/inventario.csv.gz)
+(lista arquivo a arquivo, 307.092 linhas).
 
 ## Requisitos
 
-Python 3.8 ou mais novo. Só usa a biblioteca padrão.
+- Python 3.8+
+- [pycryptodome](https://pypi.org/project/pycryptodome/)
 
-## Uso
+```
+pip install pycryptodome        # ou: uv pip install pycryptodome
+```
+
+## Uso rápido
+
+```
+python kom_extract.py extract "<pasta_do_jogo>" ./extraido --jobs 8 --key-cache ./extraido/_chaves.json
+```
+
+Exemplo (Steam no Linux):
+
+```
+python kom_extract.py extract "$HOME/.local/share/Steam/steamapps/common/GrandChase" ./extraido
+```
+
+O extrator **só lê** a pasta do jogo; nada é alterado nela.
+
+## Comandos
 
 ```
 python kom_extract.py list    <pasta_ou_kom> [--csv indice.csv]
-python kom_extract.py verify  <pasta_ou_kom>
-python kom_extract.py extract <pasta_ou_kom> <saida> [--raw] [--filtro .wav]
+python kom_extract.py verify  <pasta_ou_kom> [--jobs N] [--key-cache chaves.json]
+python kom_extract.py extract <pasta_ou_kom> <saida> [--raw] [--filtro .wav] [--jobs N] [--key-cache chaves.json]
+python kom_extract.py retry   <pasta_ou_kom> <saida> [--jobs N] [--key-cache chaves.json]
+python inventario.py          <pasta_do_jogo> [<pasta_extraida>] [--out docs]
 ```
 
-- `list` mostra o conteúdo; com `--csv` grava o índice completo (nome, tamanhos, algoritmo,
-  `MappedID`, checksum).
-- `verify` descomprime e confere tudo o que é extraível, sem gravar nada.
-- `extract` grava os arquivos em `<saida>/<caminho do kom>/`. Com `--raw`, os arquivos cifrados
-  também são gravados, sem decifrar, como `<nome>.alg<N>.<MappedID>.enc`.
-
-Exemplo:
-
-```
-python kom_extract.py extract "C:\Program Files (x86)\Steam\steamapps\common\GrandChase" C:\gc_extraido --filtro .wav
-```
-
-O extrator só lê a pasta do jogo; nada é alterado nela.
-
-## Formato V.1.0
-
-Todos os inteiros são de 32 bits, little-endian.
-
-| Offset | Conteúdo |
+| Comando | Função |
 |---|---|
-| `0x00` | Assinatura `KOG GC TEAM MASSFILE V.1.0.`, preenchida com zeros até `0x34` |
-| `0x34` | Quantidade de arquivos |
-| `0x38` | Sempre `1` |
-| `0x3C` | Desconhecido (varia por `.kom`) |
-| `0x40` | Desconhecido (fica perto da metade da quantidade de arquivos) |
-| `0x44` | adler32 do índice **cifrado** |
-| `0x48` | Tamanho do índice em bytes |
-| `0x4C` | Índice, seguido dos dados dos arquivos na ordem do índice |
+| `list` | Mostra o conteúdo; `--csv` grava o índice completo |
+| `verify` | Decifra e confere **tudo** sem gravar nada |
+| `extract` | Grava os arquivos em `<saida>/<caminho do kom>/` |
+| `retry` | Reprocessa só os `.kom` listados em `<saida>/_falhas.txt` |
+| `inventario.py` | Gera `docs/inventario.csv.gz` + `docs/INVENTARIO.md` |
 
-### Índice
+Flags comuns:
 
-O índice é um XML cifrado com XOR de chave repetida de 12 bytes, diferente em cada `.kom`.
-Como o XML sempre começa com `<?xml version="1.0"?><Files>`, a chave sai do XOR dos 12
-primeiros bytes cifrados com esse texto. Cada entrada tem esta forma:
+- `--jobs N` — processos paralelos (padrão `min(8, cpus)`).
+- `--key-cache chaves.json` — cache persistente `MappedID` → chave Blowfish; acelera
+  execuções repetidas e sobrevive a atualizações do jogo.
+- `--raw` — grava também as entradas que falharem, sem decifrar, como `<nome>.alg<N>.<MappedID>.enc`.
+- `--filtro .wav` — só nomes que terminam com o texto dado.
 
-```xml
-<File Name="exemplo.wav" Size="1234" CompressedSize="567" Checksum="89abcdef" FileTime="89abcdef" Algorithm="0" MappedID="AbCd1234" />
+## Saída
+
+```
+extraido/
+  <pasta>/<nome_do_kom>/     arquivos decifrados (espelha a pasta do jogo)
+  _falhas.txt                entradas que não decifraram (motivo por linha)
+  _chaves.json               cache de chaves (se --key-cache apontar para cá)
 ```
 
-- `Checksum` é o adler32 dos bytes como estão gravados no `.kom` (comprimidos e, se for o caso,
-  cifrados).
-- Os dados de cada arquivo ocupam `CompressedSize` bytes, um depois do outro, começando logo
-  após o índice.
+Os `.lua` saem como bytecode **KL** (LuaJIT com opcodes remapeados). Para convertê-los em
+Lua legível, use `decompile_kl.py` do
+[AngelsOnlineDev/grandchase-kom-extractor](https://github.com/AngelsOnlineDev/grandchase-kom-extractor)
+(decompilador LJD). Os `.stg` são texto UTF-16.
 
-### Algoritmos
+## Limitações
 
-- **0**: zlib.
-- **2 e 3**: zlib e, por cima, uma cifra de bloco de 8 bytes. Os bytes finais que não completam
-  um bloco (`CompressedSize % 8`) ficam sem cifrar.
+- **172 arquivos `.lua` pendentes (0,056%)**: conteúdo recente (AI_AwakenUnleashed,
+  DungeonDrama137, Herestia, Azit, CharacterActionTable de Lupus/Lire/Rin) cujo par AES-256
+  não está em nenhum corpus público. Exigem captura runtime do jogo. Ficam em
+  `_falhas.txt`; rode `retry` depois de adicionar os pares a `gc_aes_keys.py`.
+- **Themida**: protege o executável Steam. A extração dos `.kom` não depende dele, mas a
+  captura de chaves novas em Linux/Proton não funcionou (detalhes em
+  [`docs/FORMATO.md`](docs/FORMATO.md#tentativa-de-captura-em-linuxproton-dez2026-build-steam)).
+  Caminho viável: cliente Epic em Windows + scripts do toolkit.
+- **Rotação de chaves**: após atualizações do jogo, novos pares AES podem ser necessários.
+- **Bytecode KL**: os scripts não saem como Lua fonte; é preciso o decompilador (acima).
 
-### Notas sobre a cifra (não resolvida)
+## Documentação
 
-Observações feitas só a partir dos dados, para quem quiser continuar:
+- [`docs/INVENTARIO.md`](docs/INVENTARIO.md) — inventário de ativos, versão/build, cobertura.
+- [`docs/FORMATO.md`](docs/FORMATO.md) — formato V.1.0, cifras, derivação de chaves,
+  MappedID, validação e como atualizar chaves.
 
-- A chave depende do `MappedID` e é global: o mesmo ID em `.kom` diferentes produz o mesmo
-  bloco cifrado para o mesmo conteúdo.
-- O `MappedID` tem 8 caracteres de um alfabeto de 41:
-  `!*+-0123456789@ACEGIKMOQSUWY^bdfhjlnprtvx`.
-- Havia 2.392 IDs distintos, em 299 grupos de 8 anagramas. Dentro de um grupo, os IDs são
-  gerados aplicando repetidamente a permutação de posições `(1, 4, 0, 2, 5, 7, 3, 6)`; a
-  quarta aplicação é a inversão da string.
-- Um ID e o seu reverso usam a mesma chave, o que dá 1.196 chaves.
-- Blocos iguais de texto claro geram blocos cifrados iguais (comportamento de ECB).
-- Um arquivo vazio (zlib de 8 bytes) fornece um par texto claro/cifrado conhecido.
-- Testados sem sucesso: DES, Blowfish, CAST5 e RC2, com o ID usado direto como chave e com
-  derivações simples (reverso, dobra por XOR/soma, MD5).
+## Créditos e licenças
+
+- Tabelas de chaves e pipeline de cifra:
+  [rockerudon/grandchase_toolkit](https://github.com/rockerudon/grandchase_toolkit) (Rockmizx)
+  e [AngelsOnlineDev/grandchase-kom-extractor](https://github.com/AngelsOnlineDev/grandchase-kom-extractor)
+  (MIT) — veja [`LICENSE-THIRD-PARTY`](LICENSE-THIRD-PARTY). O reversing do formato foi feito
+  pela comunidade sobre a versão Epic (sem Themida).
+- Decompilador KL → Lua: [LJD](https://gitlab.com/znixian/luajit-decompiler) (Andrian Nord, MIT).
 
 ## Aviso
 
-Projeto não oficial, sem vínculo com a KOG. Este repositório não contém arquivos do jogo nem
-chaves. Use apenas com a sua própria instalação e respeite os termos de uso do jogo.
+Projeto não oficial, sem vínculo com a KOG. Este repositório **não contém arquivos do jogo**
+(apenas o extrator, as tabelas de chaves MIT e o inventário de metadados). Use apenas com a
+sua própria instalação e respeite os termos de uso do jogo.

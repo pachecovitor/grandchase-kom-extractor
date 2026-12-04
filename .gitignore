@@ -5,5 +5,13 @@ indice.csv
 *.kom
 tools/
 teste_saida/
+extraido/
+grandchase-extraido/
+_falhas.txt
+_chaves.json
+chaves.json
 __pycache__/
 *.pyc
+
+# Excecao: o inventario compactado e documentacao versionada
+!docs/inventario.csv.gz
